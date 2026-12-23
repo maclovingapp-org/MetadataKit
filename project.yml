@@ -1,0 +1,194 @@
+name: MetadataKit
+options:
+  bundleIdPrefix: com.macloving.metadatakit
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  xcodeVersion: "27.0"
+  defaultConfig: Debug
+configFiles:
+  Debug: Config/Shared.xcconfig
+  Release: Config/Shared.xcconfig
+settings:
+  base:
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: -Onone
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+      # No debugger-attach entitlement (get-task-allow) in release builds.
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+packages:
+  # Macloving updates (Sparkle feed from macloving.app), "Report a Problem…", the About window, onboarding.
+  MaclovingKit:
+    url: https://github.com/maclovingapp-org/macloving-kit
+    from: 1.0.0
+  ArgumentParser:
+    url: https://github.com/apple/swift-argument-parser
+    from: 1.5.0
+
+targets:
+  # ---------------------------------------------------------------- shared engine
+  MetadataKitCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: MetadataKitCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macloving.metadatakit.core
+        PRODUCT_NAME: MetadataKitCore
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        DEFINES_MODULE: YES
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path/../Frameworks", "@loader_path/Frameworks"]
+
+  # ---------------------------------------------------------------- app
+  MetadataKit:
+    type: application
+    platform: macOS
+    sources:
+      - path: MetadataKit
+        excludes: ["Resources/Info.plist"]
+      - path: Vendor/ExifTool
+        type: folder
+        buildPhase: resources
+      - path: Docs/Licenses
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: MetadataKitCore
+        embed: true
+      - package: MaclovingKit
+      - package: MaclovingKit
+        product: MaclovingOnboarding
+      - target: MetadataKitCLI
+        embed: true
+        codeSign: false
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macloving.metadatakit
+        # The app file is "Metadata Kit.app"; the Swift module keeps a space-free name.
+        PRODUCT_NAME: "Metadata Kit"
+        PRODUCT_MODULE_NAME: MetadataKit
+        INFOPLIST_FILE: MetadataKit/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/MetadataKit.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path/../Frameworks"]
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_EMIT_LOC_STRINGS: YES
+        LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+        ENABLE_PREVIEWS: NO
+        COMBINE_HIDPI_IMAGES: YES
+
+  # ---------------------------------------------------------------- command line tool
+  MetadataKitCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: MetadataKitCLI
+    dependencies:
+      - target: MetadataKitCore
+        embed: false
+        link: true
+      - package: ArgumentParser
+    settings:
+      base:
+        PRODUCT_NAME: metadatakit
+        PRODUCT_MODULE_NAME: MetadataKitCLI
+        PRODUCT_BUNDLE_IDENTIFIER: com.macloving.metadatakit.cli
+        # Embeds an Info.plist (with the app's version) in the binary, for `metadatakit --version`.
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path/../Frameworks", "@executable_path"]
+        SKIP_INSTALL: YES
+
+  # ---------------------------------------------------------------- onboarding review screenshots (offscreen)
+  OnboardingSnapshots:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Tools/OnboardingSnapshots
+      - path: MetadataKit/App/OnboardingContent.swift
+      - path: MetadataKit/Model/AppSettings.swift
+    dependencies:
+      - target: MetadataKitCore
+        embed: false
+        link: true
+      - package: MaclovingKit
+        product: MaclovingOnboarding
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macloving.metadatakit.onboardingsnapshots
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path"]
+        SKIP_INSTALL: YES
+
+  # ---------------------------------------------------------------- tests
+  MetadataKitTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: MetadataKitTests
+    dependencies:
+      - target: MetadataKitCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.macloving.metadatakit.tests
+        GENERATE_INFOPLIST_FILE: YES
+        LD_RUNPATH_SEARCH_PATHS: ["@loader_path/../Frameworks", "@executable_path/../Frameworks"]
+
+schemes:
+  MetadataKit:
+    build:
+      targets:
+        MetadataKit: all
+        MetadataKitCLI: all
+        MetadataKitTests: [test]
+      postActions:
+        # Sparkle and the Swift back-deployment libraries are Universal; Macloving apps are arm64 only.
+        - name: Thin embedded frameworks to arm64
+          settingsTarget: MetadataKit
+          script: |
+            "${SRCROOT}/Scripts/thin-frameworks.sh" "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
+    run:
+      config: Debug
+      executable: MetadataKit
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - name: MetadataKitTests
+          parallelizable: false
+    profile:
+      config: Release
+    archive:
+      config: Release
+  MetadataKitCLI:
+    build:
+      targets:
+        MetadataKitCLI: all
+    run:
+      config: Debug
+      executable: MetadataKitCLI
+  OnboardingSnapshots:
+    build:
+      targets:
+        OnboardingSnapshots: all
+  MetadataKitTests:
+    build:
+      targets:
+        MetadataKitTests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: MetadataKitTests
+          parallelizable: false

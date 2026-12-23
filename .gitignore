@@ -1,0 +1,9 @@
+build/
+DerivedData/
+.build/
+graphify-out/
+.serena/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+dist/

@@ -1,0 +1,1 @@
+ExifTool 13.67 from https://exiftool.org (SourceForge mirror), SHA-256 ba74e26326d4db376c06a3496db4f53bf28d99e17c8209bcc10c1431d5901437
