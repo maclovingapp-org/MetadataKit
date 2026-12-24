@@ -1,4 +1,4 @@
 // MARKETING_VERSION is MAJOR.MINOR.PATCH and is the only version ever shown.
 // Macloving issues CURRENT_PROJECT_VERSION (the build number) at release time; it is never displayed.
-MARKETING_VERSION = 1.0.2
+MARKETING_VERSION = 1.0.3
 CURRENT_PROJECT_VERSION = 1

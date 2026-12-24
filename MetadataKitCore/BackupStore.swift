@@ -87,6 +87,52 @@ public final class BackupStore: @unchecked Sendable {
         return name
     }
 
+    // MARK: - Batches being written
+
+    /// Lists every file of a batch before it is changed, so the originals can still be put back from History
+    /// when the app or the Mac stops half-way. Locked while the batch is being written.
+    final class Journal {
+        private let handle: FileHandle
+        private let encoder = BackupStore.encoder()
+
+        init(_ url: URL, batch: ChangeBatch) throws {
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+            handle = try FileHandle(forWritingTo: url)
+            flock(handle.fileDescriptor, LOCK_EX | LOCK_NB)
+            try write(batch)
+        }
+
+        func add(_ entry: BackupEntry) throws { try write(entry) }
+
+        private func write(_ value: some Encodable) throws {
+            try handle.write(contentsOf: encoder.encode(value) + Data("\n".utf8))
+        }
+
+        deinit { try? handle.close() }
+    }
+
+    private func journalURL(_ folder: URL) -> URL { folder.appendingPathComponent("journal.jsonl") }
+
+    func startJournal(_ batch: ChangeBatch) throws -> Journal { try Journal(journalURL(folder(for: batch.id)), batch: batch) }
+
+    /// The batch as far as it got, or nil while it is still being written.
+    private func recover(_ folder: URL, _ decoder: JSONDecoder) -> ChangeBatch? {
+        guard let handle = try? FileHandle(forReadingFrom: journalURL(folder)) else { return nil }
+        defer { try? handle.close() }
+        guard flock(handle.fileDescriptor, LOCK_SH | LOCK_NB) == 0, let data = try? handle.readToEnd() else { return nil }
+        let lines = data.split(separator: UInt8(ascii: "\n"))
+        guard let first = lines.first, var batch = try? decoder.decode(ChangeBatch.self, from: Data(first)) else { return nil }
+        batch.entries = lines.dropFirst().compactMap { try? decoder.decode(BackupEntry.self, from: Data($0)) }
+        return batch.entries.isEmpty ? nil : batch
+    }
+
+    private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .sortedKeys
+        return encoder
+    }
+
     func backupURL(_ name: String, in batchID: UUID) -> URL { folder(for: batchID).appendingPathComponent("files/\(name)") }
 
     /// Puts the backed-up contents back if a failed write left `url` different.
@@ -99,10 +145,9 @@ public final class BackupStore: @unchecked Sendable {
     public func save(_ batch: ChangeBatch) throws {
         lock.lock(); defer { lock.unlock() }
         try fm.createDirectory(at: folder(for: batch.id), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(batch).write(to: manifest(for: batch.id), options: .atomic)
+        try BackupStore.encoder().encode(batch).write(to: manifest(for: batch.id), options: .atomic)
+        // The manifest has everything now.
+        try? fm.removeItem(at: journalURL(folder(for: batch.id)))
     }
 
     /// Every batch, newest first.
@@ -112,25 +157,30 @@ public final class BackupStore: @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return dirs.compactMap { dir in
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent("batch.json")) else { return nil }
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent("batch.json")) else { return recover(dir, decoder) }
             return try? decoder.decode(ChangeBatch.self, from: data)
         }.sorted { $0.date > $1.date }
     }
 
     public func batch(id: UUID) -> ChangeBatch? { batches().first { $0.id == id } }
 
-    /// Puts every file of `batch` back as it was before the batch: contents, name and Finder dates.
+    /// Puts every file of `batch` back as it was before the batch: contents, name and Finder dates. Files that
+    /// can't be put back stay in the batch, so they can be tried again.
     @discardableResult
     public func undo(_ batch: ChangeBatch) -> UndoReport {
         var report = UndoReport()
         let filesDir = folder(for: batch.id).appendingPathComponent("files", isDirectory: true)
-        for entry in batch.entries {
+        let renameErrors = undoRenames(batch.entries)
+        var failed: [BackupEntry] = []
+        // Backwards, because files can share a sidecar: the first copy of it is the original.
+        for (index, entry) in zip(batch.entries.indices, batch.entries).reversed() {
             do {
-                try restore(path: entry.originalPath, current: entry.currentPath,
-                            backup: entry.backupFile.map { filesDir.appendingPathComponent($0) })
-                if let original = entry.sidecarOriginalPath, let current = entry.sidecarCurrentPath {
-                    try restore(path: original, current: current,
-                                backup: entry.sidecarBackupFile.map { filesDir.appendingPathComponent($0) })
+                if let error = renameErrors[index] { throw error }
+                if let backup = entry.backupFile {
+                    try restore(path: entry.originalPath, current: entry.currentPath, backup: filesDir.appendingPathComponent(backup))
+                }
+                if let original = entry.sidecarOriginalPath, let current = entry.sidecarCurrentPath, let backup = entry.sidecarBackupFile {
+                    try restore(path: original, current: current, backup: filesDir.appendingPathComponent(backup))
                 }
                 var values = URLResourceValues()
                 values.creationDate = entry.originalCreated
@@ -140,39 +190,70 @@ public final class BackupStore: @unchecked Sendable {
                 report.restored.append(url)
             } catch {
                 report.failures.append((entry.originalPath, error.localizedDescription))
+                failed.append(entry)
             }
         }
+        report.restored.reverse()
         var updated = batch
-        updated.undoneAt = Date()
+        if failed.isEmpty { updated.undoneAt = Date() } else { updated.entries = failed.reversed() }
         try? save(updated)
         return report
     }
 
-    private func restore(path: String, current: String, backup: URL?) throws {
+    /// Gives renamed files and sidecars their old names, all together. Returns what went wrong, by entry.
+    private func undoRenames(_ entries: [BackupEntry]) -> [Int: any Error] {
+        var moves: [FileMover.Move] = [], owners: [Int] = []
+        func add(_ index: Int, from current: String, to original: String) {
+            // A batch that stopped half-way lists files it hadn't renamed yet.
+            guard current != original, fm.fileExists(atPath: current) || !fm.fileExists(atPath: original) else { return }
+            moves.append(.init(from: URL(fileURLWithPath: current), to: URL(fileURLWithPath: original)))
+            owners.append(index)
+        }
+        for (index, entry) in entries.enumerated() {
+            if entry.backupFile == nil { add(index, from: entry.currentPath, to: entry.originalPath) }
+            if entry.sidecarBackupFile == nil, let original = entry.sidecarOriginalPath, let current = entry.sidecarCurrentPath {
+                add(index, from: current, to: original)
+            }
+        }
+        var errors: [Int: any Error] = [:]
+        for (position, result) in FileMover.perform(moves).enumerated() {
+            let move = moves[position]
+            switch result {
+            case let .success(url) where url == move.to: break
+            case .success:
+                errors[owners[position]] = CocoaError(.fileWriteFileExists, userInfo: [
+                    NSLocalizedDescriptionKey: "Another file now has the original name \(move.to.lastPathComponent).",
+                ])
+            case let .failure(error):
+                let taken = fm.fileExists(atPath: move.to.path) && fm.fileExists(atPath: move.from.path)
+                errors[owners[position]] = taken ? CocoaError(.fileWriteFileExists, userInfo: [
+                    NSLocalizedDescriptionKey: "Another file now has the original name \(move.to.lastPathComponent).",
+                ]) : error
+            }
+        }
+        return errors
+    }
+
+    private func restore(path: String, current: String, backup: URL) throws {
         let originalURL = URL(fileURLWithPath: path)
         let currentURL = URL(fileURLWithPath: current)
-        if let backup {
-            guard fm.fileExists(atPath: backup.path) else {
-                throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "The backup copy is missing."])
-            }
-            // Copy next to the destination first, then swap it in, so a failed copy never loses the file.
-            let staging = originalURL.deletingLastPathComponent()
-                .appendingPathComponent(".metadatakit-restore-\(UUID().uuidString)-\(originalURL.lastPathComponent)")
+        guard fm.fileExists(atPath: backup.path) else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "The backup copy is missing."])
+        }
+        // Copy next to the destination first, then swap it in, so a failed copy never loses the file.
+        let staging = FileMover.temporaryName(nextTo: originalURL)
+        do {
             try fm.copyItem(at: backup, to: staging)
             if fm.fileExists(atPath: originalURL.path) {
                 _ = try fm.replaceItemAt(originalURL, withItemAt: staging)
             } else {
                 try fm.moveItem(at: staging, to: originalURL)
             }
-            if current != path, fm.fileExists(atPath: currentURL.path) { try fm.removeItem(at: currentURL) }
-        } else if current != path {
-            guard !fm.fileExists(atPath: originalURL.path) else {
-                throw CocoaError(.fileWriteFileExists, userInfo: [
-                    NSLocalizedDescriptionKey: "Another file now has the original name \(originalURL.lastPathComponent).",
-                ])
-            }
-            try fm.moveItem(at: currentURL, to: originalURL)
+        } catch {
+            try? fm.removeItem(at: staging)
+            throw error
         }
+        if current != path, fm.fileExists(atPath: currentURL.path) { try fm.removeItem(at: currentURL) }
     }
 
     /// Deletes batches older than `days` (and their copies).

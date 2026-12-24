@@ -4,7 +4,7 @@ GPL-3.0 (see LICENSE). © 2026 Macloving, a Space Cherries LLC product.
 Metadata Kit includes the following third-party software.
 
 ----------------------------------------------------------------------------
-ExifTool 13.67
+ExifTool 13.71
 Copyright 2003-2026, Phil Harvey
 https://exiftool.org
 
@@ -12,7 +12,7 @@ This is free software; you can redistribute it and/or modify it under the
 same terms as Perl itself: either the Artistic License or the GNU General
 Public License, version 1 or later. ExifTool is included unmodified in
 Contents/Resources/ExifTool and runs as a separate program. Its source is the
-release archive Image-ExifTool-13.67.tar.gz from https://exiftool.org.
+release archive Image-ExifTool-13.71.tar.gz from https://exiftool.org.
 
 ExifTool's geolocation database (lib/Image/ExifTool/Geolocation.dat) is based
 on data from GeoNames (https://www.geonames.org), licensed under the Creative

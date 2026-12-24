@@ -436,7 +436,7 @@ private struct CommandLineSettings: View {
         Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/metadatakit").path
     }
 
-    private var command: String { "sudo ln -sf '\(toolPath)' /usr/local/bin/metadatakit" }
+    private var command: String { ToolInstaller.terminalCommand(tool: toolPath) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -467,10 +467,8 @@ private struct CommandLineSettings: View {
     }
 
     private func install() {
-        let script = "do shell script \"mkdir -p /usr/local/bin && ln -sf " +
-            "'\(toolPath.replacingOccurrences(of: "'", with: "'\\''"))' /usr/local/bin/metadatakit\" with administrator privileges"
         var error: NSDictionary?
-        NSAppleScript(source: script)?.executeAndReturnError(&error)
+        NSAppleScript(source: ToolInstaller.appleScript(tool: toolPath))?.executeAndReturnError(&error)
         if let error, (error[NSAppleScript.errorNumber] as? Int) != -128 {
             message = "Couldn’t install: \(error[NSAppleScript.errorMessage] as? String ?? "unknown error")"
         } else if error == nil {

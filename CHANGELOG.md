@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.3] — 2026-12-24
+
+- Undo works after renumbering files, and can be tried again if it fails.
+- Quitting waits for changes that are still being written.
+- Remove location clears coordinates it used to leave behind.
+- One bad file no longer stops a whole import.
+- ExifTool has its latest security update, and reading many photos is faster.
+
 ## [1.0.2] — 2026-12-19
 
 - With backups on, Metadata Kit changes nothing if it can't make the backup folder, and tells you why.

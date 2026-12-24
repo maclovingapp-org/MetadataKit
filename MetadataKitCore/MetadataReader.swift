@@ -32,18 +32,57 @@ public struct MetadataReader: Sendable {
     /// Reads `urls` in chunks; files ExifTool can't read come back with `readError` set.
     public func read(_ urls: [URL], chunkSize: Int = 64,
                      progress: (@Sendable (Int) -> Void)? = nil) async throws -> [MediaFile] {
-        var result: [MediaFile] = []
-        result.reserveCapacity(urls.count)
-        var index = 0
-        while index < urls.count {
-            try Task.checkCancellation()
-            let chunk = Array(urls[index..<min(index + chunkSize, urls.count)])
-            let output = try await session.execute(MetadataReader.arguments(for: chunk))
-            result += MetadataReader.parse(json: output.stdout, stderr: output.stderr, requested: chunk)
-            index += chunk.count
-            progress?(index)
+        let chunks = stride(from: 0, to: urls.count, by: chunkSize).map { Array(urls[$0..<min($0 + chunkSize, urls.count)]) }
+        // ExifTool works on one file at a time, so long lists are shared between a few of them.
+        let extra = min(chunks.count / 2, MetadataReader.mostHelpers)
+        let sessions = [session] + (0..<extra).map { _ in ExifToolSession(exiftoolURL: session.exiftoolURL) }
+        defer { sessions.dropFirst().forEach { $0.shutDown() } }
+        return try await withThrowingTaskGroup(of: (worker: Int, chunk: Int, files: [MediaFile]).self) { group in
+            var results = [[MediaFile]](repeating: [], count: chunks.count)
+            var next = 0, done = 0
+            func start(_ worker: Int) {
+                guard next < chunks.count else { return }
+                let index = next, session = sessions[worker]
+                next += 1
+                group.addTask { (worker, index, try await MetadataReader.readChunk(chunks[index], session: session)) }
+            }
+            for worker in sessions.indices { start(worker) }
+            while let finished = try await group.next() {
+                results[finished.chunk] = finished.files
+                done += finished.files.count
+                progress?(done)
+                start(finished.worker)
+            }
+            return results.flatMap { $0 }
         }
-        return result
+    }
+
+    /// ExifTools started next to the shared one while a long list is read.
+    static let mostHelpers = max(0, min(3, ProcessInfo.processInfo.activeProcessorCount / 2 - 1))
+
+    private static func readChunk(_ urls: [URL], session: ExifToolSession) async throws -> [MediaFile] {
+        try Task.checkCancellation()
+        do {
+            let output = try await session.execute(arguments(for: urls), timeout: max(60, Double(urls.count) * 10))
+            return parse(json: output.stdout, stderr: output.stderr, requested: urls)
+        } catch let error as ExifToolError {
+            guard case .notFound = error else {
+                if case .perlMissing = error { throw error }
+                if case .launchFailed = error { throw error }
+                // One file ExifTool hangs or stops on shouldn't take the others with it: find it by halving.
+                if urls.count == 1 { return [unreadable(urls[0], error.localizedDescription)] }
+                let half = urls.count / 2
+                return try await readChunk(Array(urls[..<half]), session: session) + readChunk(Array(urls[half...]), session: session)
+            }
+            throw error
+        }
+    }
+
+    private static func unreadable(_ url: URL, _ reason: String) -> MediaFile {
+        var file = MediaFile(url: url, kind: MediaKind(pathExtension: url.pathExtension) ?? .photo)
+        file.readError = reason
+        readFileSystemDates(into: &file)
+        return file
     }
 
     /// Blocking form for the command-line tool.

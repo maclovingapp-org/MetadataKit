@@ -64,7 +64,7 @@ public enum RenamePattern {
         case "yy": return String(format: "%02d", date.year % 100)
         case "MM": return String(format: "%02d", date.month)
         case "MMM":
-            let symbols = DateFormatter().shortMonthSymbols ?? []
+            let symbols = monthNames
             return symbols.indices.contains(date.month - 1) ? symbols[date.month - 1] : String(date.month)
         case "dd": return String(format: "%02d", date.day)
         case "HH": return String(format: "%02d", date.hour)
@@ -74,12 +74,15 @@ public enum RenamePattern {
         }
     }
 
+    private static let monthNames = DateFormatter().shortMonthSymbols ?? []
+
     /// Removes characters Finder or the file system won't accept.
     static func sanitize(_ name: String) -> String {
         var cleaned = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
         cleaned = String(cleaned.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.map(Character.init))
-        if cleaned.utf8.count > 200 { cleaned = String(cleaned.prefix(200)) }
+        // Names can have 255 bytes; this leaves room for a number and the extension.
+        while cleaned.utf8.count > 200 { cleaned.removeLast() }
         return cleaned.isEmpty ? "Untitled" : cleaned
     }
 

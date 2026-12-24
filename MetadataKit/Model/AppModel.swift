@@ -102,6 +102,9 @@ final class AppModel {
     // Work in progress
     private(set) var loading: (done: Int, total: Int)?
     private(set) var applying: (done: Int, total: Int)?
+    private(set) var isUndoing = false
+    /// Files are being changed; quitting waits for this.
+    var isWriting: Bool { applying != nil || isUndoing }
     var importRequest: ImportRequest?
     var confirmingApply = false
     var toast: Toast?
@@ -282,7 +285,7 @@ final class AppModel {
     }
 
     func apply(undoManager: UndoManager?) async {
-        guard let session, let action = currentAction else { return }
+        guard applying == nil, !isUndoing, let session, let action = currentAction else { return }
         let changes = plannedChanges.filter { $0.problem == nil && !$0.isEmpty }
         guard !changes.isEmpty else { return }
         let byURL = Dictionary(files.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
@@ -339,9 +342,12 @@ final class AppModel {
     }
 
     func undo(batchID: UUID) async {
+        guard !isWriting else { return NSSound.beep() }
         guard let batch = history.first(where: { $0.id == batchID }) ?? store.batch(id: batchID), batch.canUndo else { return }
         let store = self.store
+        isUndoing = true
         let report = await Task.detached { store.undo(batch) }.value
+        isUndoing = false
         // Files return to their original names.
         let back = Dictionary(batch.entries.map { (URL(fileURLWithPath: $0.currentPath), URL(fileURLWithPath: $0.originalPath)) },
                               uniquingKeysWith: { a, _ in a })

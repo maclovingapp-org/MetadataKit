@@ -16,7 +16,10 @@
 package Image::ExifTool;
 
 use strict;
-require 5.004;  # require 5.004 for UNIVERSAL::isa (otherwise 5.002 would do)
+# most things will work with 5.002, but
+# - 5.004 is required for UNIVERSAL::isa
+# - 5.005 is required for localization of hash elements
+require 5.005;
 require Exporter;
 use File::RandomAccess;
 use overload;
@@ -29,7 +32,7 @@ use vars qw($VERSION $RELEASE @ISA @EXPORT_OK %EXPORT_TAGS $AUTOLOAD @fileTypes
             %jpegMarker %specialTags %fileTypeLookup $testLen $exeDir
             %static_vars $advFmtSelf $configFile @configFiles $noConfig);
 
-$VERSION = '13.67';
+$VERSION = '13.71';
 $RELEASE = '';
 @ISA = qw(Exporter);
 %EXPORT_TAGS = (
@@ -211,9 +214,10 @@ my @writeTypes = qw(JPEG TIFF GIF CRW MRW ORF RAF RAW PNG MIE PSD XMP PPM EPS
 my %writeTypes; # lookup for writable file types (hash filled if required)
 
 # file extensions that we can't write for various base types
-# (See here for 3FR reason: https://exiftool.org/forum/index.php?msg=17570)
+# (See here for 3FR reason: https://exiftool.org/forum/index.php?msg=17570, and
+#  here for why it was allowed again: https://github.com/exiftool/exiftool/issues/476)
 %noWriteFile = (
-    TIFF => [ qw(3FR DCR K25 KDC SRF) ],
+    TIFF => [ qw(DCR K25 KDC SRF) ],
     XMP  => [ qw(SVG INX NXD) ],
     JP2  => [ qw(J2C JPC) ],
     MOV  => [ qw(INSV) ],
@@ -887,7 +891,6 @@ my %moduleName = (
     JP2  => 'Jpeg2000',
     JPEG => '',
     JUMBF=> 'Jpeg2000',
-    JXL  => 'Jpeg2000',
     KVAR => 'Kandao',
     LFP  => 'Lytro',
     LRI  => 0,
@@ -2049,7 +2052,7 @@ my %systemTagsNotes = (
             formats, but does not include ThumbnailImage or PreviewImage.  Includes
             video and audio data for MOV/MP4.  The L<XMP-et:OriginalImageHash and
             XMP-et:OriginalImageHashType tags|XMP.html#ExifTool> provide a way to store
-            the this hash value and the hash type in the file.
+            the this hash value and the hash type in the file
         },
     },
     Geolocate => {
@@ -3435,7 +3438,7 @@ sub GetRequestedTags($)
 # Get tag value
 # Inputs: 0) ExifTool object reference
 #         1) tag key or tag name with optional group names (case insensitive)
-#            (or flattened tagInfo for getting field values, not part of public API)
+#            (or flattened tagInfo ref for getting field values, not part of public API)
 #         2) [optional] Value type: PrintConv, ValueConv, Both, Raw, Bin or Rational, the
 #            default is PrintConv or ValueConv, depending on the PrintConv option setting
 #         3) raw field value (not part of public API)
@@ -3445,47 +3448,10 @@ sub GetValue($$;$)
 {
     local $_;
     my ($self, $tag, $type) = @_; # plus: ($rawFieldValue)
-    my (@convTypes, $tagInfo, $valueConv, $both);
+    my (@convTypes, $tagInfo, $valueConv, $both, $value);
     my $rawValue = $$self{VALUE};
 
-    # get specific tag key if tag has a group name
-    if ($tag =~ /^(.*):(.+)/) {
-        my ($gp, $tg) = ($1, $2);
-        my ($i, $key, @keys);
-        unless (defined $$rawValue{$tg}) {
-            my ($match) = grep /^$tg$/i, keys %$rawValue;
-            $tg = $match if $match;
-        }
-        # build list of tag keys in the order of priority (no index
-        # is top priority, otherwise higher index is higher priority)
-        for ($key=$tg, $i=$$self{DUPL_TAG}{$tg} || 0; ; --$i) {
-            push @keys, $key if defined $$rawValue{$key};
-            last if $i <= 0;
-            $key = "$tg ($i)";
-        }
-        if (@keys) {
-            $key = $self->GroupMatches($gp, \@keys);
-            $tag = $key if $key;
-        }
-    } elsif (not defined $$rawValue{$tag} and $tag !~ / /) {
-        # fix case of tag name
-        unless (defined $$rawValue{$tag}) {
-            my ($match) = grep /^$tag$/i, keys %$rawValue;
-            $tag = $match if $match;
-        }
-    }
-    # figure out what conversions to do
-    if ($type) {
-        return $$self{TAG_EXTRA}{$tag}{Rational} if $type eq 'Rational';
-        return $$self{TAG_EXTRA}{$tag}{BinVal} if $type eq 'Bin';
-    } else {
-        $type = $$self{OPTIONS}{PrintConv} ? 'PrintConv' : 'ValueConv';
-    }
-
-    # start with the raw value
-    my $value = $$rawValue{$tag};
-    if (not defined $value) {
-        return () unless ref $tag;
+    if (ref $tag) {
         # get the value of a structure field
         $tagInfo = $tag;
         $tag = $$tagInfo{Name};
@@ -3496,6 +3462,41 @@ sub GetValue($$;$)
             push @convTypes, 'PrintConv' unless $type eq 'ValueConv';
         }
     } else {
+        # get specific tag key if tag has a group name
+        if ($tag =~ /^(.*):(.+)/) {
+            my ($gp, $tg) = ($1, $2);
+            my ($i, $key, @keys);
+            unless (defined $$rawValue{$tg}) {
+                my ($match) = grep /^$tg$/i, keys %$rawValue;
+                $tg = $match if $match;
+            }
+            # build list of tag keys in the order of priority (no index
+            # is top priority, otherwise higher index is higher priority)
+            for ($key=$tg, $i=$$self{DUPL_TAG}{$tg} || 0; ; --$i) {
+                push @keys, $key if defined $$rawValue{$key};
+                last if $i <= 0;
+                $key = "$tg ($i)";
+            }
+            if (@keys) {
+                $key = $self->GroupMatches($gp, \@keys);
+                $tag = $key if $key;
+            }
+        } elsif (not defined $$rawValue{$tag} and $tag !~ / /) {
+            # fix case of tag name
+            unless (defined $$rawValue{$tag}) {
+                my $lc = lc $tag;
+                lc eq $lc and $tag = $_, last foreach keys %$rawValue;
+            }
+        }
+        # figure out what conversions to do
+        if ($type) {
+            return $$self{TAG_EXTRA}{$tag}{Rational} if $type eq 'Rational';
+            return $$self{TAG_EXTRA}{$tag}{BinVal} if $type eq 'Bin';
+        } else {
+            $type = $$self{OPTIONS}{PrintConv} ? 'PrintConv' : 'ValueConv';
+        }
+        $value = $$rawValue{$tag};
+        return () unless defined $value;
         $tagInfo = $$self{TAG_INFO}{$tag};
         if ($$tagInfo{Struct} and ref $value) {
             # must load XMPStruct.pl just in case (should already be loaded if
@@ -3594,7 +3595,7 @@ sub GetValue($$;$)
         for (;;) {
             if (defined $conv) {
                 # get values of required tags if this is a Composite tag
-                if (ref $val eq 'HASH' and not @val) {
+                if (ref $val eq 'HASH' and not @val and $$tagInfo{IsComposite}) {
                     # disable escape of source values so we don't double escape them
                     my $oldEscape = $$self{ESCAPE_PROC};
                     delete $$self{ESCAPE_PROC};
@@ -3602,7 +3603,7 @@ sub GetValue($$;$)
                     my $oldFilter = $$self{OPTIONS}{Filter};
                     delete $$self{OPTIONS}{Filter};
                     foreach (keys %$val) {
-                        next unless defined $$val{$_};
+                        next unless defined $$val{$_} and not ref $$val{$_};
                         $raw[$_] = $$rawValue{$$val{$_}};
                         ($val[$_], $prt[$_]) = $self->GetValue($$val{$_}, 'Both');
                         next if defined $val[$_] or not $$tagInfo{Require}{$_};
@@ -4942,7 +4943,7 @@ sub Exists($$;$)
     } elsif ($writing) {
         # (named pipes already exist, but we pretend that they don't
         #  so we will be able to write them, so test for pipe with -p)
-        return(-e $file and not -p $file);
+        return((-e $file or -l $file) and not -p $file);
     } else {
         return(-e $file);
     }
@@ -7388,7 +7389,7 @@ sub ProcessJPEG($$;$)
             }
             # ignore any extra junk between segments in the Xiaomi mess
             if ($skipped and $$dirInfo{XiaomiMess} and ($nextMarker == 0 or
-                $nextMarker == -1 or $marker == 0))
+                $nextMarker == -1 or defined $marker and $marker == 0))
             {
                 $skipped = 0;
             }
@@ -8643,7 +8644,9 @@ sub DoProcessTIFF($$;$)
         } else {
             delete $$self{EXIF_DATA}; # create from scratch;
         }
-        $self->VerboseDir('TIFF') if $$self{OPTIONS}{Verbose} and length($$self{INDENT}) > 2;
+        if ($$self{OPTIONS}{Verbose} and length($$self{INDENT}) > 2 and not $outfile) {
+            $self->VerboseDir('TIFF');
+        }
     } elsif ($outfile) {
         delete $$self{EXIF_DATA};  # create from scratch
     } else {
@@ -9502,7 +9505,7 @@ sub HandleTag($$$$;%)
 #------------------------------------------------------------------------------
 # Add tag to hash of extracted information
 # Inputs: 0) ExifTool object reference
-#         1) reference to tagInfo hash or tag name
+#         1) reference to tagInfo hash or tag name for Extra tag
 #         2) data value (or reference to require hash if Composite)
 #         3) optional family 0 group, 4) optional family 1 group
 # Returns: tag key or undef if no value
@@ -9990,7 +9993,7 @@ sub ProcessBinaryData($$$)
             $tagInfo = $self->GetTagInfo($tagTablePtr, $index);
             unless ($tagInfo) {
                 next unless defined $tagInfo;
-                # $entry = offset of value relative to directory start (or end if negative)
+                # $entry = offset of value relative to directory start (or ignore if negative)
                 my $entry = int($index) * $increment + $varSize;
                 if ($entry < 0) {
                     $entry += $size;
@@ -10016,7 +10019,7 @@ sub ProcessBinaryData($$$)
         }
         # get relative offset of this entry
         my $entry = int($index) * $increment + $varSize;
-        # allow negative indices to represent bytes from end
+        # allow negative indices to represent bytes relative to end
         if ($entry < 0) {
             $entry += $size;
             next if $entry < 0;
@@ -10146,6 +10149,8 @@ sub ProcessBinaryData($$$)
             } else {
                 $len = $more;
             }
+            my $extra = $mask ? sprintf(', mask 0x%.2x',$mask) : '';
+            $extra .= sprintf(', offset 0x%.4x',$entry) if $index != $entry;
             $self->VerboseInfo($index, $tagInfo,
                 Table  => $tagTablePtr,
                 Value  => $val,
@@ -10155,7 +10160,7 @@ sub ProcessBinaryData($$$)
                 Addr   => $entry+$dirStart+$base+$dataPos,
                 Format => $format,
                 Count  => $count,
-                Extra  => $mask ? sprintf(', mask 0x%.2x',$mask) : undef,
+                Extra  => $extra,
             );
         }
         $offAdj and $self->VPrint(2, $offAdj);

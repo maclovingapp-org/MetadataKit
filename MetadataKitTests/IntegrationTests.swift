@@ -110,6 +110,56 @@ final class IntegrationTests {
         #expect(try read([url]).first?.gps == nil)
     }
 
+    /// Every copy of the coordinates has to go, not only the one the app shows.
+    @Test func removingTheLocationLeavesNoCoordinates() async throws {
+        let photo = try makeJPEG("gps.jpg", taken: "2024:07:14 10:00:00")
+        _ = try session.executeSync(["-overwrite_original", "-GPSLatitude=48.8", "-GPSLatitudeRef=N", "-GPSLongitude=2.2", "-GPSLongitudeRef=E",
+            "-XMP-exif:GPSLatitude=48.8", "-XMP-exif:GPSLongitude=2.2", "-XMP-exif:GPSDestLatitude=48.8",
+            "-XMP-iptcExt:LocationShownGPSLatitude=48.8", "-XMP-iptcExt:LocationShownCity=Paris", photo.path])
+        let video = folder.appendingPathComponent("gps.mov")
+        try await makeMovie(video)
+        _ = try session.executeSync(["-overwrite_original", "-Keys:GPSCoordinates=48.8, 2.2", "-UserData:GPSCoordinates=48.8, 2.2",
+            "-ItemList:GPSCoordinates=48.8, 2.2", "-Keys:LocationName=Home", "-XMP-exif:GPSLatitude=48.8",
+            "-UserData:LocationInformation=Home Lat=48.8 Lon=2.2 Alt=0 Role=shooting Body=earth Notes=", video.path])
+        for url in [photo, video] {
+            let file = try #require(try read([url]).first)
+            #expect(file.gps != nil)
+            let (report, _) = await apply(.location(.remove), to: [file])
+            #expect(report.failures.isEmpty)
+            let left = try session.executeSync(["-G1", "-a", "-s", "-*GPS*", "-*Location*", url.path]).stdout
+            #expect(!left.contains("GPS") && !left.contains("Home") && !left.contains("48"), "\(left)")
+        }
+        #expect(try session.executeSync(["-s3", "-XMP-iptcExt:LocationShownCity", photo.path]).stdout.contains("Paris"))
+    }
+
+    @Test func fileNamesWithLineBreaksWork() async throws {
+        let odd = try makeJPEG("-line\nbreak\\.jpg", taken: "2020:01:01 10:00:00"), plain = try makeJPEG("plain.jpg", taken: "2020:01:01 10:00:00")
+        let files = try await MetadataReader(session: session).read([odd, plain])
+        #expect(files.allSatisfy { $0.readError == nil && $0.dates[.dateTaken]?.hour == 10 })
+        let (report, _) = await apply(.shift(DateShift(hours: 1)), to: files, fields: [.dateTaken])
+        #expect(report.failures.isEmpty)
+        #expect(try read([odd]).first?.dates[.dateTaken]?.hour == 11)
+    }
+
+    @Test func readingSpeed() async throws {
+        let first = try makeJPEG("s0.jpg", taken: "2020:01:01 10:00:00")
+        var urls = [first]
+        for index in 1..<640 {
+            let url = folder.appendingPathComponent("s\(index).jpg")
+            try FileManager.default.copyItem(at: first, to: url)
+            urls.append(url)
+        }
+        _ = try await session.version()
+        var count = 0
+        let time = try await ContinuousClock().measure { count = try await MetadataReader(session: session).read(urls).count }
+        #expect(count == 640)
+        let alone = ContinuousClock().measure { _ = try? MetadataReader(session: session).readSync(urls) }
+        print("PERF reading 640 photos: \(time), with one ExifTool \(alone)")
+        let files = try read(Array(urls.prefix(60)))
+        let writing = await ContinuousClock().measure { _ = await apply(.shift(DateShift(hours: 1)), to: files) }
+        print("PERF changing 60 photos: \(writing)")
+    }
+
     @Test func fillsMissingDateFromFileNameAndRenames() async throws {
         let url = try makeJPEG("IMG_20180102_030405.jpg", taken: nil)
         let (report, _) = await apply(.fromFilename(missingTime: .keepExisting), to: try read([url]), fields: [.dateTaken])

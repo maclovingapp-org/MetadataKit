@@ -26,9 +26,11 @@ public struct MetadataWriter: Sendable {
         let work = changes.filter { $0.problem == nil && !$0.isEmpty }
         var report = WriteReport()
         var batch = ChangeBatch(title: action.summary, origin: origin)
+        var journal: BackupStore.Journal?
         if options.keepBackups {
             do {
                 _ = try store.prepare(batch)
+                journal = try store.startJournal(batch)
             } catch {
                 // Backups are on, so a file that can't be backed up is never changed.
                 let reason = "Nothing was changed, because the backup folder couldn't be created: \(error.localizedDescription)"
@@ -37,19 +39,22 @@ public struct MetadataWriter: Sendable {
             }
         }
         let canBackUp = options.keepBackups
+        // Keeps macOS from slowing down or ending the app while files are half done.
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .suddenTerminationDisabled], reason: "Changing files")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         var entries: [BackupEntry] = []
-        var renames: [(entryIndex: Int?, change: PlannedChange, file: MediaFile)] = []
+        var renames: [(PlannedChange, MediaFile)] = []
 
         for (index, change) in work.enumerated() {
             progress?(index, work.count)
             guard let file = files[change.url] else { continue }
             if change.newName != nil {
-                renames.append((nil, change, file))
+                renames.append((change, file))
                 continue
             }
             do {
                 let entry = try await applyContent(change, file: file, options: options, batchID: batch.id,
-                                                   index: index, backUp: canBackUp, report: &report)
+                                                   index: index, journal: journal, report: &report)
                 if canBackUp || entry.backupFile == nil && !needsContentWrite(change) {
                     entries.append(entry)
                 }
@@ -60,7 +65,7 @@ public struct MetadataWriter: Sendable {
         }
 
         if !renames.isEmpty {
-            let renameEntries = performRenames(renames.map { ($0.change, $0.file) }, options: options, report: &report)
+            let renameEntries = performRenames(renames, journal: journal, report: &report)
             entries += renameEntries
         }
         progress?(work.count, work.count)
@@ -71,6 +76,7 @@ public struct MetadataWriter: Sendable {
             do {
                 try store.save(batch)
                 report.batch = batch
+                journal = nil
             } catch {
                 let url = report.changed.first ?? report.renamed.values.first ?? store.root
                 report.warnings.append((url, "This change couldn't be added to History, so it can't be undone there. The originals are in \(store.folder(for: batch.id).path)."))
@@ -88,7 +94,7 @@ public struct MetadataWriter: Sendable {
     // MARK: - Contents and Finder dates
 
     private func applyContent(_ change: PlannedChange, file: MediaFile, options: WriteOptions, batchID: UUID, index: Int,
-                              backUp: Bool, report: inout WriteReport) async throws -> BackupEntry {
+                              journal: BackupStore.Journal?, report: inout WriteReport) async throws -> BackupEntry {
         let url = file.url
         let before = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
         var entry = BackupEntry(originalPath: url.path, currentPath: url.path)
@@ -97,13 +103,14 @@ public struct MetadataWriter: Sendable {
 
         if needsContentWrite(change) {
             let sidecar = options.updateSidecars ? file.sidecar : nil
-            if backUp {
+            if journal != nil {
                 entry.backupFile = try store.backUp(url, into: batchID, index: index)
                 if let sidecar {
                     entry.sidecarOriginalPath = sidecar.path
                     entry.sidecarCurrentPath = sidecar.path
                     entry.sidecarBackupFile = try store.backUp(sidecar, into: batchID, index: index)
                 }
+                try journal?.add(entry)
             }
             let output: ExifToolOutput
             do {
@@ -128,12 +135,17 @@ public struct MetadataWriter: Sendable {
             if let sidecar {
                 let args = MetadataWriter.sidecarArguments(for: change, sidecar: sidecar)
                 if args.count > MetadataWriter.commonWriteArguments.count + 1 {
-                    let sidecarOutput = try await session.execute(args)
-                    if let failure = MetadataWriter.failure(in: sidecarOutput) {
-                        report.warnings.append((url, "Sidecar not updated: \(failure)"))
+                    // The photo itself has changed by now, so a problem here must not hide that from History.
+                    var problem: String?
+                    do { problem = MetadataWriter.failure(in: try await session.execute(args)) } catch { problem = error.localizedDescription }
+                    if let problem {
+                        if let name = entry.sidecarBackupFile { try? store.restoreIfChanged(sidecar, from: name, in: batchID) }
+                        report.warnings.append((url, "Sidecar not updated: \(problem)"))
                     }
                 }
             }
+        } else {
+            try journal?.add(entry)
         }
 
         // Finder dates: the planned value, or the original one again (writing can touch them).
@@ -142,7 +154,10 @@ public struct MetadataWriter: Sendable {
         values.contentModificationDate = change.dates[.fileModified].map { $0.instant(fallbackZone: options.zone) }
             ?? entry.originalModified
         var target = url
-        try target.setResourceValues(values)
+        do { try target.setResourceValues(values) } catch {
+            guard needsContentWrite(change) else { throw error }
+            report.warnings.append((url, "Finder dates not set: \(error.localizedDescription)"))
+        }
         return entry
     }
 
@@ -169,6 +184,9 @@ public struct MetadataWriter: Sendable {
     // MARK: - ExifTool arguments
 
     static let commonWriteArguments = ["-overwrite_original_in_place", "-P", "-m", "-api", "QuickTimeUTC=1"]
+
+    /// Coordinates are also kept as the destination, and as the places where the photo was made and what it shows.
+    static let removeXMPLocation = ["-XMP:GPS*=", "-XMP:Location*GPS*="]
 
     /// The ExifTool arguments for one file's change.
     public static func arguments(for change: PlannedChange, file: MediaFile, options: WriteOptions) -> [String] {
@@ -223,9 +241,9 @@ public struct MetadataWriter: Sendable {
             }
         case .remove?:
             if file.kind == .video {
-                args += ["-Keys:GPSCoordinates=", "-UserData:GPSCoordinates=", "-ItemList:GPSCoordinates="]
+                args += ["-QuickTime:GPS*=", "-QuickTime:Location*="] + removeXMPLocation
             } else {
-                args += ["-GPS:all=", "-XMP-exif:GPSLatitude=", "-XMP-exif:GPSLongitude=", "-XMP-exif:GPSAltitude="]
+                args += ["-GPS:all="] + removeXMPLocation
             }
         case nil:
             break
@@ -257,7 +275,7 @@ public struct MetadataWriter: Sendable {
         if let d = change.dates[.dateModified] { args.append("-XMP-xmp:ModifyDate=\(d.exifStringWithOffset)") }
         switch change.location {
         case let .set(c)?: args += ["-XMP-exif:GPSLatitude=\(c.latitude)", "-XMP-exif:GPSLongitude=\(c.longitude)"]
-        case .remove?: args += ["-XMP-exif:GPSLatitude=", "-XMP-exif:GPSLongitude=", "-XMP-exif:GPSAltitude="]
+        case .remove?: args += removeXMPLocation
         case nil: break
         }
         args.append(sidecar.path)
@@ -266,63 +284,62 @@ public struct MetadataWriter: Sendable {
 
     // MARK: - Renames
 
-    /// Renames in two steps (everything to a temporary name, then to its final name) so files in the same
-    /// batch can trade names.
-    private func performRenames(_ items: [(PlannedChange, MediaFile)], options: WriteOptions,
+    /// Renames everything together, so files in the same batch can trade names. Sidecars go with their files.
+    private func performRenames(_ items: [(PlannedChange, MediaFile)], journal: BackupStore.Journal?,
                                 report: inout WriteReport) -> [BackupEntry] {
         let fm = FileManager.default
-        struct Pending { var file: MediaFile; var temp: URL; var final: URL; var sidecar: URL?; var sidecarFinal: URL? }
-        var pending: [Pending] = []
+        var moves: [FileMover.Move] = [], entries: [BackupEntry] = []
+        var sidecarMoves: [Int: Int] = [:], movedSidecars = Set<String>()
         for (change, file) in items {
             guard let newName = change.newName else { continue }
             let folder = file.url.deletingLastPathComponent()
-            let temp = folder.appendingPathComponent(".metadatakit-\(UUID().uuidString)-\(file.name)")
-            do {
-                try fm.moveItem(at: file.url, to: temp)
-                var sidecarFinal: URL?
-                if let sidecar = file.sidecar, fm.fileExists(atPath: sidecar.path) {
-                    let newBase = (newName as NSString).deletingPathExtension
-                    // "IMG.CR2.xmp" keeps the RAW extension in the sidecar name; "IMG.xmp" doesn't.
-                    let keepsExtension = sidecar.deletingPathExtension().lastPathComponent == file.name
-                    let sidecarName = keepsExtension ? "\(newName).\(sidecar.pathExtension)" : "\(newBase).\(sidecar.pathExtension)"
-                    sidecarFinal = folder.appendingPathComponent(sidecarName)
-                }
-                pending.append(Pending(file: file, temp: temp, final: folder.appendingPathComponent(newName),
-                                       sidecar: file.sidecar, sidecarFinal: sidecarFinal))
-            } catch {
-                report.failures.append((file.url, error.localizedDescription))
-            }
-        }
-        var entries: [BackupEntry] = []
-        for item in pending {
-            let before = try? item.temp.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
-            var destination = item.final
-            if fm.fileExists(atPath: destination.path) {
-                // Someone else took the name meanwhile: fall back to a numbered one.
-                let taken = ChangePlanner.namesInFolder(destination.deletingLastPathComponent())
-                let name = RenamePattern.uniqueName(base: destination.deletingPathExtension().lastPathComponent,
-                                                    ext: destination.pathExtension, taken: taken)
-                destination = destination.deletingLastPathComponent().appendingPathComponent(name)
-            }
-            do {
-                try fm.moveItem(at: item.temp, to: destination)
-            } catch {
-                try? fm.moveItem(at: item.temp, to: item.file.url)
-                report.failures.append((item.file.url, error.localizedDescription))
-                continue
-            }
-            var entry = BackupEntry(originalPath: item.file.url.path, currentPath: destination.path)
+            let before = try? file.url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+            var entry = BackupEntry(originalPath: file.url.path, currentPath: folder.appendingPathComponent(newName).path)
             entry.originalCreated = before?.creationDate
             entry.originalModified = before?.contentModificationDate
-            if let sidecar = item.sidecar, let sidecarFinal = item.sidecarFinal,
-               !fm.fileExists(atPath: sidecarFinal.path), (try? fm.moveItem(at: sidecar, to: sidecarFinal)) != nil {
+            if let sidecar = file.sidecar, fm.fileExists(atPath: sidecar.path), movedSidecars.insert(sidecar.path.lowercased()).inserted {
+                // "IMG.CR2.xmp" keeps the RAW extension in the sidecar name; "IMG.xmp" doesn't.
+                let keepsExtension = sidecar.deletingPathExtension().lastPathComponent == file.name
+                let base = keepsExtension ? newName : (newName as NSString).deletingPathExtension
                 entry.sidecarOriginalPath = sidecar.path
-                entry.sidecarCurrentPath = sidecarFinal.path
+                entry.sidecarCurrentPath = folder.appendingPathComponent("\(base).\(sidecar.pathExtension)").path
+            }
+            do { try journal?.add(entry) } catch {
+                report.failures.append((file.url, error.localizedDescription))
+                continue
             }
             entries.append(entry)
-            report.renamed[item.file.url] = destination
-            report.changed.append(destination)
         }
-        return entries
+        for entry in entries { moves.append(.init(from: URL(fileURLWithPath: entry.originalPath), to: URL(fileURLWithPath: entry.currentPath), numbered: true)) }
+        for (index, entry) in entries.enumerated() {
+            guard let from = entry.sidecarOriginalPath, let to = entry.sidecarCurrentPath, from != to else { continue }
+            sidecarMoves[index] = moves.count
+            moves.append(.init(from: URL(fileURLWithPath: from), to: URL(fileURLWithPath: to)))
+        }
+        let results = FileMover.perform(moves)
+        return entries.enumerated().compactMap { index, entry in
+            var entry = entry
+            let url = URL(fileURLWithPath: entry.originalPath)
+            if let position = sidecarMoves[index] {
+                switch results[position] {
+                case let .success(moved): entry.sidecarCurrentPath = moved.path
+                case let .failure(error):
+                    entry.sidecarCurrentPath = entry.sidecarOriginalPath
+                    report.warnings.append((url, "Sidecar not renamed: \(error.localizedDescription)"))
+                }
+            }
+            switch results[index] {
+            case let .success(destination):
+                entry.currentPath = destination.path
+                report.renamed[url] = destination
+                report.changed.append(destination)
+                return entry
+            case let .failure(error):
+                report.failures.append((url, error.localizedDescription))
+                // Only the sidecar moved: keep that in History, so it can go back.
+                entry.currentPath = entry.originalPath
+                return entry.sidecarCurrentPath != entry.sidecarOriginalPath ? entry : nil
+            }
+        }
     }
 }

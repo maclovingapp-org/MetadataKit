@@ -188,7 +188,7 @@ public enum ChangePlanner {
                            existingNames: (URL) -> Set<String>) -> [PlannedChange] {
         var takenByFolder: [URL: Set<String>] = [:]
         // Names leaving their folder in this batch become free for the others.
-        let renaming = Set(files.map { $0.url.lastPathComponent.lowercased() })
+        let leaving = Dictionary(grouping: files) { $0.url.deletingLastPathComponent() }
         var result: [PlannedChange] = []
         for (index, file) in files.enumerated() {
             var change = PlannedChange(url: file.url)
@@ -200,9 +200,8 @@ public enum ChangePlanner {
             }
             let folder = file.url.deletingLastPathComponent()
             if takenByFolder[folder] == nil {
-                let inFolder = Set(files.filter { $0.url.deletingLastPathComponent() == folder }
-                    .map { $0.url.lastPathComponent.lowercased() })
-                takenByFolder[folder] = existingNames(folder).subtracting(inFolder.intersection(renaming))
+                takenByFolder[folder] = existingNames(folder)
+                    .subtracting((leaving[folder] ?? []).map { $0.url.lastPathComponent.lowercased() })
             }
             let base = RenamePattern.render(settings.pattern, date: date, originalName: file.name,
                                             camera: file.details.camera, index: index)
